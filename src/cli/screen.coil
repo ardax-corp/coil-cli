@@ -301,6 +301,65 @@ fn render_diff(Buffer prev, Buffer next, ColorLevel level) -> string {
     return out;
 }
 
+/// The buffer as lines of text for printing inline (command output, not a
+/// full-screen app): no cursor moves, one `\n`-terminated line per row,
+/// SGR codes only where the style changes, and each row's trailing
+/// unstyled blanks dropped. With `ColorLevel::None` it is plain text.
+///
+/// # Examples
+///
+/// ```
+/// use cli::screen::{buffer, render_lines};
+/// use cli::style::plain;
+/// use cli::color::ColorLevel;
+/// # use tests::assert;
+/// let b = buffer(10, 2);
+/// b.put(0, 0, "ok", plain());
+/// b.put(2, 1, "x", plain());
+/// assert!(render_lines(b, ColorLevel::None) == "ok\n  x\n");
+/// ```
+fn render_lines(Buffer b, ColorLevel level) -> string {
+    let out = "";
+    let none = plain();
+    let colour = match level {
+        ColorLevel::None => false,
+        default => true,
+    };
+    let y = 0;
+    while y < b.rows {
+        // The last cell worth printing: not an unstyled blank.
+        let last = -1;
+        let x = 0;
+        while x < b.cols {
+            let c = b.get(x, y);
+            if c.text != "" && (c.text != " " || !c.style.eq(none)) {
+                last = x;
+            }
+            x++;
+        }
+        let cur = none;
+        x = 0;
+        while x <= last {
+            let c = b.get(x, y);
+            x++;
+            if c.text == "" {
+                continue;
+            }
+            if colour && !cur.eq(c.style) {
+                out = out + style_switch(c.style, level);
+                cur = c.style;
+            }
+            out = out + c.text;
+        }
+        if colour && !cur.eq(none) {
+            out = out + "\e[0m";
+        }
+        out = out + "\n";
+        y++;
+    }
+    return out;
+}
+
 /// The whole buffer: clear, then every row.
 fn render_full(Buffer next, ColorLevel level) -> string {
     return "\e[H\e[2J" + render_diff(buffer(next.cols, next.rows), next, level);

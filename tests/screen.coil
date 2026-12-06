@@ -1,10 +1,12 @@
 use tests::assert;
+use text::Searchable;
 use cli::screen::Buffer;
 use cli::screen::Screen;
 use cli::screen::buffer;
 use cli::screen::screen;
 use cli::screen::render_diff;
 use cli::screen::render_full;
+use cli::screen::render_lines;
 use cli::screen::light_box;
 use cli::screen::ascii_box;
 use cli::style::plain;
@@ -78,4 +80,22 @@ test("screen presents full then diffs") {
     let k = s.frame();
     k.put(0, 0, "x", plain());
     assert!(strip(s.present()) == "x");
+}
+
+test("render lines for inline output") {
+    let b = buffer(8, 3);
+    b.put(0, 0, "ab", plain());
+    b.put(1, 2, "z", plain());
+    assert!(
+        render_lines(b, ColorLevel::None) == "ab\n\n z\n",
+        "plain rows, trailing blanks dropped",
+    );
+    let bold = plain().bold();
+    let c = buffer(6, 1);
+    c.put(0, 0, "hi", bold);
+    let out = render_lines(c, ColorLevel::Basic);
+    assert!(
+        out.starts_with("\e[0m\e[1mhi") && out.ends_with("\e[0m\n"),
+        "styled run reset at the end",
+    );
 }
