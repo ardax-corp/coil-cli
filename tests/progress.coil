@@ -12,6 +12,9 @@ use cli::progress::dots;
 use cli::progress::bar;
 use cli::progress::spinner;
 use cli::width::width;
+use cli::progress::render_bytes_line;
+use cli::progress::human_byte_rate;
+use cli::progress::multi;
 
 test("ascii bar") {
     assert!(render_bar(ascii(), 0, 10, 10) == "[          ]");
@@ -63,4 +66,22 @@ test("disabled bars draw nothing") {
     let s = spinner("x", false);
     s.tick();
     s.finish("done");
+}
+
+test("byte lines") {
+    assert!(human_byte_rate(1536, 1000) == "1.5 KiB/s");
+    let l = render_bytes_line(ascii(), "", 512, 1024, 1000, 40);
+    assert!(l.len() <= 40, l);
+}
+
+test("multi bar lines") {
+    let m = multi(60, false);
+    let a = m.add_bytes("a.tar.gz", 2048);
+    let b = m.add("git", 0);
+    m.inc(a, 1024);
+    m.done(b, "ok git");
+    let ls = m.lines();
+    assert!(ls.len() == 2, "two lines");
+    assert!(ls[1] == "ok git", ls[1]);
+    assert!(width(ls[0]) <= 59, ls[0]);
 }
