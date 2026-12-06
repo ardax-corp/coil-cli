@@ -166,6 +166,24 @@ fn human_rate(int count, int elapsed_ms) -> string {
     return one_decimal(per) + "/s";
 }
 
+/// `12.3 MiB/s`-style bytes per second; `""` before any time passed.
+///
+/// # Examples
+///
+/// ```
+/// use cli::progress::human_byte_rate;
+/// # use tests::assert;
+/// assert!(human_byte_rate(3145728, 1000) == "3.0 MiB/s");
+/// assert!(human_byte_rate(100, 0) == "");
+/// ```
+fn human_byte_rate(int bytes, int elapsed_ms) -> string {
+    if elapsed_ms <= 0 {
+        return "";
+    }
+    let per = (bytes as float * 1000.0 / elapsed_ms as float) as int;
+    return human_bytes(per) + "/s";
+}
+
 /// Remaining time estimate in ms, or -1 when it cannot be told yet.
 fn eta_ms(int current, int total, int elapsed_ms) -> int {
     if current <= 0 || total <= 0 || current >= total || elapsed_ms <= 0 {
@@ -186,6 +204,41 @@ fn render_line(
     int elapsed_ms,
     int cols,
 ) -> string {
+    return render_line_of(st, label, current, total, elapsed_ms, cols, false);
+}
+
+/// `render_line` for a byte count: sizes and rate in binary units,
+/// `label ▕████▍    ▏ 45% 1.5 MiB/3.2 MiB 2.1 MiB/s ETA 3s`.
+///
+/// # Examples
+///
+/// ```
+/// use cli::progress::{ascii, render_bytes_line};
+/// use text::{Searchable};
+/// # use tests::assert;
+/// let l = render_bytes_line(ascii(), "get", 1048576, 2097152, 1000, 80);
+/// assert!(l.ends_with("] 50% 1.0 MiB/2.0 MiB 1.0 MiB/s ETA 1s"));
+/// ```
+fn render_bytes_line(
+    BarStyle st,
+    string label,
+    int current,
+    int total,
+    int elapsed_ms,
+    int cols,
+) -> string {
+    return render_line_of(st, label, current, total, elapsed_ms, cols, true);
+}
+
+fn render_line_of(
+    BarStyle st,
+    string label,
+    int current,
+    int total,
+    int elapsed_ms,
+    int cols,
+    bool bytes,
+) -> string {
     let pct = 0;
     if total > 0 {
         pct = current * 100 / total;
@@ -195,6 +248,10 @@ fn render_line(
     }
     let info = format("%i%% %i/%i", pct, current, total);
     let rate = human_rate(current, elapsed_ms);
+    if bytes {
+        info = format("%i%% ", pct) + human_bytes(current) + "/" + human_bytes(total);
+        rate = human_byte_rate(current, elapsed_ms);
+    }
     if rate != "" {
         info = info + " " + rate;
     }
@@ -291,6 +348,8 @@ class Bar {
     pub cols: int,
     /// Draw at all. Pass whether stderr is a terminal.
     pub enabled: bool,
+    /// Steps are bytes: sizes and rate in binary units (`bytes_bar`).
+    pub bytes: bool,
     out: Stream,
     start_ns: int,
     last_ns: int,
@@ -301,7 +360,15 @@ class Bar {
 /// whether stderr is a terminal.
 fn bar(int total, int cols, bool enabled) -> Bar {
     let now = mono_nanos();
-    return new Bar(total, 0, "", blocks(), cols, enabled, stderr(), now, 0, false);
+    return new Bar(total, 0, "", blocks(), cols, enabled, false, stderr(), now, 0, false);
+}
+
+/// A bar for a download or copy of `total` bytes (see `render_bytes_line`),
+/// otherwise as `bar`.
+fn bytes_bar(int total, int cols, bool enabled) -> Bar {
+    let b = bar(total, cols, enabled);
+    b.bytes = true;
+    return b;
 }
 
 impl Bar {
@@ -330,13 +397,14 @@ impl Bar {
 
     /// The line as it would be drawn now (see `render_line`).
     pub fn line() -> string {
-        return render_line(
+        return render_line_of(
             self.style,
             self.label,
             self.current,
             self.total,
             self.elapsed_ms(),
             self.cols - 1,
+            self.bytes,
         );
     }
 
@@ -443,5 +511,183 @@ impl Spinner {
             return;
         }
         emit(self.out, "\r" + message + "\e[K\n");
+    }
+}
+
+/// Several progress lines drawn together as one block on stderr, for work
+/// that runs side by side (parallel downloads). Each line is a bar (a
+/// `total` above 0) or a spinner (`total` 0, for work of unknown size);
+/// `done` replaces a line with a final message. The block is redrawn in
+/// place, at most every 80ms; with `enabled` false nothing is written.
+///
+/// # Examples
+///
+/// ```no_run
+/// use cli::progress::multi;
+/// use cli::term::{columns, stderr_is_tty};
+/// let m = multi(columns(), stderr_is_tty());
+/// let a = m.add_bytes("coil.tar.gz", 1048576);
+/// let b = m.add("git fetch", 0);
+/// m.inc(a, 65536);
+/// m.done(b, "✓ git fetch");
+/// m.finish();
+/// ```
+class MultiBar {
+    /// Columns to fit in (the terminal width).
+    pub cols: int,
+    /// Draw at all. Pass whether stderr is a terminal.
+    pub enabled: bool,
+    /// The glyphs of every bar line.
+    pub style: BarStyle,
+    labels: Vec<string>,
+    currents: Vec<int>,
+    totals: Vec<int>,
+    bytes: Vec<bool>,
+    starts: Vec<int>,
+    // "" while running, else the line's final text.
+    messages: Vec<string>,
+    out: Stream,
+    lines_drawn: int,
+    last_ns: int,
+    frame: int,
+}
+
+/// An empty block of progress lines on stderr, `cols` wide. `enabled`
+/// should be whether stderr is a terminal.
+fn multi(int cols, bool enabled) -> MultiBar {
+    let ls: Vec<string> = Vec::new();
+    let cs: Vec<int> = Vec::new();
+    let ts: Vec<int> = Vec::new();
+    let bs: Vec<bool> = Vec::new();
+    let ss: Vec<int> = Vec::new();
+    let ms: Vec<string> = Vec::new();
+    return new MultiBar(cols, enabled, blocks(), ls, cs, ts, bs, ss, ms, stderr(), 0, 0, 0);
+}
+
+impl MultiBar {
+    /// Adds a line for `total` steps (0: a spinner) and returns its index.
+    pub fn add(string label, int total) -> int {
+        self.labels.push(label);
+        self.currents.push(0);
+        self.totals.push(total);
+        self.bytes.push(false);
+        self.starts.push(mono_nanos());
+        self.messages.push("");
+        self.draw(false);
+        return self.labels.len() - 1;
+    }
+
+    /// Adds a line for `total` bytes (0: size unknown yet) and returns its index.
+    pub fn add_bytes(string label, int total) -> int {
+        let i = self.add(label, total);
+        self.bytes[i] = true;
+        return i;
+    }
+
+    /// Advances line `i` by `n` steps and redraws (throttled).
+    pub fn inc(int i, int n) {
+        self.currents[i] = self.currents[i] + n;
+        self.draw(false);
+    }
+
+    /// Sets line `i` to `n` steps done and redraws (throttled).
+    pub fn set(int i, int n) {
+        self.currents[i] = n;
+        self.draw(false);
+    }
+
+    /// Sets line `i`'s total (once a size is known).
+    pub fn set_total(int i, int total) {
+        self.totals[i] = total;
+        self.draw(false);
+    }
+
+    /// Changes line `i`'s label.
+    pub fn set_label(int i, string label) {
+        self.labels[i] = label;
+        self.draw(false);
+    }
+
+    /// Replaces line `i` with `message` for good.
+    pub fn done(int i, string message) {
+        self.messages[i] = message;
+        self.draw(true);
+    }
+
+    /// The lines as they would be drawn now.
+    pub fn lines() -> Vec<string> {
+        let out: Vec<string> = Vec::new();
+        let now = mono_nanos();
+        let i = 0;
+        while i < self.labels.len() {
+            if self.messages[i] != "" {
+                out.push(truncate(self.messages[i], self.cols - 1, "…"));
+            } else if self.totals[i] <= 0 {
+                let l = render_spinner(
+                    dots(),
+                    self.frame + i,
+                    self.labels[i],
+                    (now - self.starts[i]) / 1000000,
+                );
+                if self.bytes[i] && self.currents[i] > 0 {
+                    l = l + " " + human_bytes(self.currents[i]);
+                }
+                out.push(truncate(l, self.cols - 1, "…"));
+            } else {
+                out.push(
+                    render_line_of(
+                        self.style,
+                        self.labels[i],
+                        self.currents[i],
+                        self.totals[i],
+                        (now - self.starts[i]) / 1000000,
+                        self.cols - 1,
+                        self.bytes[i],
+                    ),
+                );
+            }
+            i++;
+        }
+        return out;
+    }
+
+    /// Redraws the block now if enough time passed (or `force`).
+    pub fn draw(bool force) {
+        if !self.enabled {
+            return;
+        }
+        let now = mono_nanos();
+        if !force && self.lines_drawn > 0 && now - self.last_ns < REDRAW_NS {
+            return;
+        }
+        self.last_ns = now;
+        self.frame++;
+        let text = "";
+        if self.lines_drawn > 1 {
+            text = format("\e[%iA", self.lines_drawn - 1);
+        }
+        let ls = self.lines();
+        let i = 0;
+        while i < ls.len() {
+            if i > 0 {
+                text = text + "\n";
+            }
+            text = text + "\r" + ls[i] + "\e[K";
+            i++;
+        }
+        emit(self.out, text);
+        self.lines_drawn = ls.len();
+    }
+
+    /// Final redraw; the cursor moves below the block.
+    pub fn finish() {
+        if !self.enabled {
+            return;
+        }
+        self.draw(true);
+        if self.lines_drawn > 0 {
+            emit(self.out, "\n");
+        }
+        self.lines_drawn = 0;
     }
 }
