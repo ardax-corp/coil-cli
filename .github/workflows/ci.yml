@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+  # Run workflow with `macos` ticked runs the macOS leg on any branch.
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: "Also run on macOS"
+        type: boolean
+        default: true
 
 # A new push to a pull request cancels that PR's older runs. Runs on the
 # default branch are never cancelled once started.
@@ -25,7 +33,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS only when asked (PR label `ci:macos`, or Run workflow): its
+        # runners are capped, and queued macOS jobs held runs for hours.
+        os: ${{ fromJSON((inputs.macos || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v4
 
