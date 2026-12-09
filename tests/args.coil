@@ -1,5 +1,6 @@
 use tests::assert;
 use cli::args::{Command, Matches, Parsed, ArgError, command, error_message, distance};
+use text::Searchable;
 
 fn v(string... xs) -> Vec<string> {
     return xs;
